@@ -17,7 +17,7 @@ from the volcanoPower design.
 from __future__ import annotations
 
 import numpy as np
-from scipy import optimize, stats
+from scipy import optimize, special, stats
 
 from ._common import check_alpha, check_target_power, prepare
 from .inversion import pvalue as _pvalue
@@ -25,11 +25,18 @@ from .inversion import pvalue as _pvalue
 __all__ = [
     "power",
     "power_bounds",
+    "power_se_bounds",
+    "power_se_marginal",
     "mde",
     "mde_bounds",
     "p_at_power",
     "power_table",
 ]
+
+# Above this df the SE is effectively known; the plug-in power is the
+# expected power to well below 1e-3, so power_se_marginal returns it
+# directly (also avoids Gamma/weight overflow at very large df).
+_SE_MARGINAL_PLUGIN_DF = 300.0
 
 
 def power(estimate, se, df=None, alpha=0.05):
@@ -96,6 +103,93 @@ def power_bounds(estimate, se, alpha=0.05, df_low=2.0, df_high=None):
     else:
         power_high = power(estimate, se, df=df_high, alpha=alpha)
     return power_low, power_high
+
+
+def power_se_bounds(estimate, se, df=None, alpha=0.05, confidence=0.95):
+    """Power interval from uncertainty in the standard error estimate.
+
+    Plug-in power conditions on the observed SE as if it were exact.
+    When the SE is itself estimated from data with ``df`` residual
+    degrees of freedom, ``df * se^2 / sigma^2 ~ chi2(df)``, so the true
+    SE ``sigma`` is uncertain. This returns the power interval implied
+    by a ``confidence``-level interval for sigma: power decreases in
+    sigma (at fixed effect), so the lower power bound uses the upper
+    sigma bound and vice versa.
+
+    With ``df=None`` the SE is treated as known (the z case), so both
+    bounds equal the plug-in power (a zero-width interval).
+
+    This is the SE-uncertainty analog of :func:`power_bounds` (which
+    brackets over unknown df). It removes the *SE-noise* component of
+    the plug-in optimism, but not the effect-noise (winner's curse)
+    component: the effect estimate is still plugged in as truth.
+
+    Returns ``(power_low, power_high)``.
+    """
+    check_alpha(alpha)
+    if not 0.0 < float(confidence) < 1.0:
+        raise ValueError("confidence must be in (0, 1)")
+    estimate, se, df_arr = prepare(estimate, se, df)
+    if df_arr is None:
+        pw = power(estimate, se, df=None, alpha=alpha)
+        return pw, pw.copy()
+    tail = (1.0 - float(confidence)) / 2.0
+    chi_lo = stats.chi2.ppf(tail, df_arr)  # small quantile -> large sigma
+    chi_hi = stats.chi2.ppf(1.0 - tail, df_arr)  # large quantile -> small sigma
+    sigma_low = se * np.sqrt(df_arr / chi_hi)
+    sigma_high = se * np.sqrt(df_arr / chi_lo)
+    power_high = power(estimate, sigma_low, df=df_arr, alpha=alpha)
+    power_low = power(estimate, sigma_high, df=df_arr, alpha=alpha)
+    return power_low, power_high
+
+
+def power_se_marginal(estimate, se, df=None, alpha=0.05, n_nodes=48):
+    """Power averaged over the sampling distribution of the SE.
+
+    Rather than conditioning on the observed SE (plug-in) or taking a
+    confidence bound, this integrates power over the true sigma implied
+    by the observed SE: ``sigma = se * sqrt(df / W)`` with
+    ``W ~ chi2(df)``. Conditioning on a downward-fluctuated SE inflates
+    the noncentrality and hence the plug-in power; integrating over the
+    full chi-square weight removes that convexity bias and yields the
+    expected power given the observed SE.
+
+    With ``df=None`` the SE is known, and this equals the plug-in power.
+    For ``df >= 300`` the SE is essentially known as well (the
+    correction is below ~1e-3), so the plug-in power is returned.
+
+    The expectation is evaluated with Gauss-Laguerre quadrature matched
+    to the chi-square kernel (``W = 2X`` with ``X ~ Gamma(df/2, 1)``),
+    vectorized across features sharing each df value, so it is fast and
+    deterministic while staying accurate over the whole df range.
+    """
+    check_alpha(alpha)
+    estimate, se, df_arr = prepare(estimate, se, df)
+    if df_arr is None:
+        return power(estimate, se, df=None, alpha=alpha)
+
+    t = np.atleast_1d(estimate).ravel() / np.atleast_1d(se).ravel()
+    df_flat = df_arr.ravel()
+    out = np.empty(t.shape, dtype=float)
+
+    # large df: SE is known to high accuracy, plug-in is the limit
+    large = df_flat >= _SE_MARGINAL_PLUGIN_DF
+    if np.any(large):
+        out[large] = power(t[large], 1.0, df=df_flat[large], alpha=alpha)
+
+    # W = 2X, X ~ Gamma(df/2, 1): weight x^(df/2 - 1) e^-x, so a
+    # generalized Gauss-Laguerre rule with lam = df/2 - 1 is exact for
+    # polynomials and gives  sum_j w_j g(2 x_j) = Gamma(df/2) E[g(W)].
+    for d in np.unique(df_flat[~large]):
+        d = float(d)
+        lam = d / 2.0 - 1.0
+        x, w = special.roots_genlaguerre(n_nodes, lam)
+        idx = df_flat == d
+        # ncp = t * sqrt(W / df) = t * sqrt(2x / d); cap where power saturates
+        ncp = np.clip(t[idx][:, None] * np.sqrt(2.0 * x[None, :] / d), -40.0, 40.0)
+        pw = power(ncp, 1.0, df=d, alpha=alpha)
+        out[idx] = np.sum(pw * w[None, :], axis=1) / special.gamma(d / 2.0)
+    return out.reshape(np.shape(estimate))
 
 
 def mde(se, df=None, alpha=0.05, target_power=0.8):

@@ -1,0 +1,2 @@
+n,m_per_group,spearman_abs_stat_vs_p_t,spearman_abs_stat_vs_p_wilcoxon,ratio_t_q05,ratio_t_median,ratio_t_q95,ratio_wilcoxon_tinv_q05,ratio_wilcoxon_tinv_median,ratio_wilcoxon_tinv_q95,ratio_wilcoxon_zinv_q05,ratio_wilcoxon_zinv_median,ratio_wilcoxon_zinv_q95,frac_wilcoxon_off_by_20pct,frac_wilcoxon_off_by_50pct
+1000,10,-1,-0.939529,1,1,1,0.40773,1.08613,2.81232,0.413922,1.14596,2.89971,0.509764,0.233299

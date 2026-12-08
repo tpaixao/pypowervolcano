@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 
 from ._common import prepare
 from .inversion import pvalue as _pvalue
-from .power import p_at_power, power, power_bounds
+from .power import p_at_power, power, power_bounds, power_se_bounds
 
 __all__ = ["volcano"]
 
@@ -21,6 +21,8 @@ def volcano(
     target_power=0.8,
     df_low=2.0,
     conservative_unknown=True,
+    se_uncertainty=False,
+    se_confidence=0.95,
     cmap="viridis",
     ax=None,
     colorbar=True,
@@ -52,6 +54,12 @@ def volcano(
       ncp smaller df means less power (coloring), but at a fixed
       p-value smaller df means a larger statistic and more power
       (frontier lines).
+    - ``se_uncertainty=True`` with a finite ``df``: the point plug-in
+      power is replaced by the conservative lower bound from
+      ``power_se_bounds`` at ``se_confidence``, i.e. the power implied
+      by the upper end of the SE's confidence interval. This removes
+      the optimism from treating an estimated SE as exact (dominant at
+      small df). Ignored when ``df=None`` (the SE is known).
 
     ``pvalue`` is the raw two-sided p-value from the same model as
     ``se``; when omitted it is recomputed under the z reference (or
@@ -73,6 +81,9 @@ def volcano(
     if df_arr is None:
         lo, hi = power_bounds(est, se_arr, alpha=alpha, df_low=df_low)
         pw = lo if conservative_unknown else 0.5 * (lo + hi)
+    elif se_uncertainty:
+        lo, _hi = power_se_bounds(est, se_arr, df=df_arr, alpha=alpha, confidence=se_confidence)
+        pw = lo
     else:
         pw = power(est, se_arr, df=df_arr, alpha=alpha)
 
@@ -144,7 +155,10 @@ def volcano(
 
     if colorbar:
         cb = fig.colorbar(sc, ax=ax)
-        cb.set_label("plug-in power")
+        if se_uncertainty and df_arr is not None:
+            cb.set_label(f"power (lower {se_confidence * 100:g}% bound on SE)")
+        else:
+            cb.set_label("plug-in power")
 
     ax.set_xlabel(xlabel)
     ax.set_ylabel("$-\\log_{10}$ p")

@@ -47,7 +47,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-from pypowervolcano import p_at_power, power, power_bounds, pvalue, se_from_pvalue  # noqa: E402
+from pypowervolcano import p_at_power, power, power_bounds, power_se_bounds, power_se_marginal, pvalue, se_from_pvalue  # noqa: E402
 
 SEED = 20261027
 ALPHA = 0.05
@@ -528,6 +528,80 @@ def plot_unknown_df(res, path):
 
 
 # ----------------------------------------------------------------------------
+# 3b. SE-uncertainty bound: coverage and de-biasing (closes the loop on #1)
+# ----------------------------------------------------------------------------
+
+
+def exp_se_bounds(n=1500, df_grid=(2.0, 5.0, 10.0, None), confidence=0.95):
+    """Two questions about the SE-uncertainty machinery:
+
+    1. Coverage: does ``power_se_bounds(theta_hat, se_est, confidence)``
+       actually contain the quantity it brackets, ``power(theta_hat,
+       se_true)``, at the nominal rate? (It should, by construction:
+       the bracket is a monotone map of a chi-square CI for sigma.)
+    2. De-biasing: how much of the issue-#1 optimism does the SE-aware
+       quantity remove? Compare plug-in, marginal and the lower bound
+       against the realized power ``power(theta, se_true)``.
+    """
+    rng = rng_for("se_bounds")
+    theta, se_true = simulate_table(rng, n, pi_null=0.75, alt_sd=2.0)
+    rows = []
+    for df in df_grid:
+        theta_hat, se_est = estimate_pair(rng, theta, se_true, df)
+        plug = power(theta_hat, se_est, df=df)
+        marg = power_se_marginal(theta_hat, se_est, df=df)
+        low, high = power_se_bounds(theta_hat, se_est, df=df, confidence=confidence)
+        true_at_obs = power(theta_hat, se_true, df=df)  # bracket target
+        true_pow = power(theta, se_true, df=df)  # what issue #1 really cares about
+        covered = (low <= true_at_obs) & (true_at_obs <= high)
+        rows.append(
+            dict(
+                df=label(df),
+                n=n,
+                confidence=confidence,
+                coverage=float(covered.mean()),
+                bias_plug=float((plug - true_pow).mean()),
+                bias_marg=float((marg - true_pow).mean()),
+                bias_low=float((low - true_pow).mean()),
+                mae_plug=float(np.abs(plug - true_pow).mean()),
+                mae_marg=float(np.abs(marg - true_pow).mean()),
+                mae_low=float(np.abs(low - true_pow).mean()),
+                frac_plug_at_target=float((plug >= TARGET).mean()),
+                frac_marg_at_target=float((marg >= TARGET).mean()),
+                frac_low_at_target=float((low >= TARGET).mean()),
+                frac_true_at_target=float((true_pow >= TARGET).mean()),
+                mean_width=float((high - low).mean()),
+            )
+        )
+    return dict(rows=rows, df_grid=df_grid, confidence=confidence)
+
+
+def plot_se_bounds(res, path):
+    labels_ = [label(df) for df in res["df_grid"]]
+    x = np.arange(len(labels_))
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.6))
+    ax = axes[0]
+    cov = [r["coverage"] for r in res["rows"]]
+    ax.bar(x, cov, 0.6)
+    ax.axhline(res["confidence"], color="k", ls="--", lw=1, label=f"nominal {res['confidence']:.0%}")
+    ax.set_xticks(x, labels_)
+    ax.set_ylim(0, 1)
+    ax.set(ylabel="coverage", title="(a) power_se_bounds coverage vs realized power")
+    ax.legend(fontsize=8, loc="lower right")
+    ax = axes[1]
+    for key, name in (("bias_plug", "plug-in"), ("bias_marg", "marginal"), ("bias_low", "lower bound")):
+        ax.plot(x, [r[key] for r in res["rows"]], marker="o", label=name)
+    ax.axhline(0, color="k", lw=0.8)
+    ax.set_xticks(x, labels_)
+    ax.set(ylabel="mean(power - true power)", title="(b) bias vs realized power (issue #1)")
+    ax.legend(fontsize=8)
+    fig.suptitle("SE-uncertainty bounds and de-biased power", y=1.02)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
+# ----------------------------------------------------------------------------
 # 4. se_from_pvalue round trip at tiny df and tiny p
 # ----------------------------------------------------------------------------
 
@@ -561,13 +635,14 @@ def exp_roundtrip(df_grid=(1.0, 2.0, 3.0, 5.0, 10.0, None), ncp_grid=(0.5, 1, 2,
 # ----------------------------------------------------------------------------
 
 
-EXPERIMENTS = ("plugin_power", "shrinkage", "lrt", "rank_test", "unknown_df", "roundtrip")
+EXPERIMENTS = ("plugin_power", "shrinkage", "lrt", "rank_test", "unknown_df", "se_bounds", "roundtrip")
 QUICK = dict(
     plugin_power=dict(n=600),
     shrinkage=dict(n=300),
     lrt=dict(n=500, n_grid=(5, 10, 30)),
     rank_test=dict(n=120, m=8),
     unknown_df=dict(n_mc=10_000, df_full=(2.0, 3.0, 10.0, None)),
+    se_bounds=dict(n=200),
     roundtrip=dict(n=300),
 )
 
@@ -619,6 +694,12 @@ def run(selected=EXPERIMENTS, overrides=None, outdir=RESULTS, make_figures=True)
             )
             if make_figures:
                 plot_unknown_df(res, outdir / "fig_unknown_df.png")
+        elif name == "se_bounds":
+            res = exp_se_bounds(**kw)
+            write_csv(outdir / "se_bounds.csv", res["rows"])
+            summary[name] = res["rows"]
+            if make_figures:
+                plot_se_bounds(res, outdir / "fig_se_bounds.png")
         elif name == "roundtrip":
             res = exp_roundtrip(**kw)
             write_csv(outdir / "roundtrip.csv", res["rows"])
@@ -680,6 +761,14 @@ def print_summary(summary):
             print(f"  {r['df']:>7} {f(r['crit_0p05'], 2):>6} {f(r['ncp_needed_for_target'], 2):>8} {f(r['p_at_target'], 4):>9} "
                   f"{f(r['neglog10_p_at_target'], 2):>8} {f(r['power_at_fixed_p_df2_frontier']):>22}")
         print(f"  df=2 frontier sits lower than z frontier: {u['frontier_df2_lower_than_z']};  at fixed p-value smaller df => more power: {u['smaller_df_more_power_at_fixed_p']}")
+
+    if "se_bounds" in summary:
+        print("\n== 3b. SE-uncertainty bound (closes the loop on issue #1) ==")
+        print(f"{'df':>6} {'coverage':>8} {'bias_plug':>10} {'bias_marg':>10} {'bias_low':>10} {'width':>7} {'@tgt:plug/marg/low/true':>24}")
+        for r in summary["se_bounds"]:
+            print(f"{r['df']:>6} {f(r['coverage']):>8} {f(r['bias_plug']):>10} {f(r['bias_marg']):>10} {f(r['bias_low']):>10} "
+                  f"{f(r['mean_width']):>7} "
+                  f"{f(r['frac_plug_at_target'])}/{f(r['frac_marg_at_target'])}/{f(r['frac_low_at_target'])}/{f(r['frac_true_at_target'])}")
 
     if "roundtrip" in summary:
         print("\n== 4. se_from_pvalue round trip ==")

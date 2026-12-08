@@ -2,7 +2,16 @@ import numpy as np
 import pytest
 from scipy import stats
 
-from pypowervolcano import mde, mde_bounds, p_at_power, power, power_bounds, power_table
+from pypowervolcano import (
+    mde,
+    mde_bounds,
+    p_at_power,
+    power,
+    power_bounds,
+    power_se_bounds,
+    power_se_marginal,
+    power_table,
+)
 
 ALPHA = 0.05
 
@@ -128,3 +137,70 @@ def test_invalid_inputs():
         power(1.0, 1.0, alpha=1.5)
     with pytest.raises(ValueError):
         mde(1.0, target_power=0.01)
+
+
+def test_power_se_bounds_zero_width_under_z():
+    theta = np.array([0.0, 1.0, 2.0])
+    se = np.array([0.5, 0.5, 0.5])
+    lo, hi = power_se_bounds(theta, se, df=None)
+    np.testing.assert_allclose(lo, hi)
+    np.testing.assert_allclose(lo, power(theta, se, df=None))
+
+
+def test_power_se_bounds_bracket_point_power():
+    theta = np.array([0.0, 1.0, 2.0])
+    se = np.array([0.3, 0.5, 0.8])
+    for df in (2.0, 4.0, 13.5):
+        lo, hi = power_se_bounds(theta, se, df=df)
+        pt = power(theta, se, df=df)
+        assert np.all(lo <= pt) and np.all(pt <= hi)
+
+
+def test_power_se_bounds_null_is_alpha():
+    for df in (1.0, 2.0, 10.0):
+        lo, hi = power_se_bounds(0.0, 0.3, df=df)
+        np.testing.assert_allclose(lo, 0.05, atol=1e-12)
+        np.testing.assert_allclose(hi, 0.05, atol=1e-12)
+
+
+def test_power_se_bounds_narrow_as_df_grows():
+    lo2, hi2 = power_se_bounds(2.0, 0.5, df=2.0)
+    lo50, hi50 = power_se_bounds(2.0, 0.5, df=50.0)
+    assert hi50 - lo50 < hi2 - lo2
+
+
+def test_power_se_marginal_below_plug_in_at_small_df():
+    # the convexity bias: conditioning on the observed SE overstates power
+    plug = power(2.0, 0.5, df=2.0)
+    marg = power_se_marginal(2.0, 0.5, df=2.0)
+    assert marg < plug
+
+
+def test_power_se_marginal_converges_to_plug_in():
+    plug = power(2.0, 0.5, df=1000.0)
+    marg = power_se_marginal(2.0, 0.5, df=1000.0)
+    np.testing.assert_allclose(marg, plug, atol=1e-3)
+
+
+def test_power_se_marginal_null_is_alpha():
+    for df in (1.0, 2.0, 10.0):
+        np.testing.assert_allclose(power_se_marginal(0.0, 0.3, df=df), 0.05, atol=1e-12)
+
+
+def test_power_se_marginal_matches_mc():
+    # independent Monte Carlo check of the quadrature
+    rng = np.random.default_rng(0)
+    for df, e, s in ((2.0, 2.0, 0.5), (10.0, 1.0, 0.5), (30.0, 3.0, 1.0)):
+        w = rng.chisquare(df, 100_000)
+        sigma = s * np.sqrt(df / w)
+        mc = float(np.mean(power(e, sigma, df=df)))
+        np.testing.assert_allclose(power_se_marginal(e, s, df=df), mc, atol=3e-3)
+
+
+def test_power_se_functions_invalid():
+    with pytest.raises(ValueError):
+        power_se_bounds(1.0, 0.5, df=2.0, confidence=1.5)
+    with pytest.raises(ValueError):
+        power_se_bounds(1.0, -0.5, df=2.0)
+    with pytest.raises(ValueError):
+        power_se_marginal(1.0, 0.5, df=2.0, alpha=0.0)
